@@ -1,0 +1,24 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌, ◌<◌, ◌≤◌
+from Rattle.kiss_icp_base.crate.given use
+    voxel_any_within_aos_base-given, voxel_nearest_aos_base-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub voxel_nearest_aos_base {𝓁} : voxel_nearest_aos_base-given {𝓁, _}
+voxel_nearest_aos_base = record {
+  loop-i = λ now.
+    (1 ≤ now.i)
+    × (now.i ≤ now.n)
+    × (now.best_idx < now.n)
+    × (length now.out_dist.old ≡ length now.args.out_dist.old);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub voxel_any_within_aos_base {𝓁} : voxel_any_within_aos_base-given {𝓁, _}
+voxel_any_within_aos_base = record {
+  loop-i = λ now. now.i ≤ now.n;
+  loop-i-measure = λ now. now.n - now.i;
+}

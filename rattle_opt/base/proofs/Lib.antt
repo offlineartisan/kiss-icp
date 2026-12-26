@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.dsp_core.specs.Lemmas.Canon use canon
+from Rattle.kiss_icp_base.crate.needs use
+    dist3_scalar-returns-goal, sq_dist3_scalar-returns-goal
+
+pub ruleset default_tactic = (with_elements, auto, canon)
+
+pub sq_dist3_scalar-returns {𝓁} : sq_dist3_scalar-returns-goal {𝓁}
+sq_dist3_scalar-returns known =
+    grind only (
+      known.sub64-dx.ensures,
+      known.sub64-dy.ensures,
+      known.sub64-dz.ensures,
+      known.mul64.ensures,
+      known.mul64-2.ensures,
+      known.mul64-3.ensures,
+      known.add64-d2_xy.ensures,
+      known.add64.ensures,
+      canon
+    )
+
+pub dist3_scalar-returns {𝓁} : dist3_scalar-returns-goal {𝓁}
+dist3_scalar-returns known =
+    grind only (known.sq_dist3_scalar.ensures, known.sqrt64_total.ensures, canon)

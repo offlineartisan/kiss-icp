@@ -1,0 +1,48 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod SqrtMono
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.dsp_core.specs.Dot use dot3_fma64
+from Rattle.dsp_core.specs.Lanes use lane_f64
+from Rattle.dsp_core.specs.Lemmas.Canon use canon
+from Rattle.dsp_core.specs.Lemmas.SimdLanes64 use simd_op64
+from Rattle.kiss_icp_opt.crate.needs use
+    sq_dist3_fma64-returns-goal, sq_dist3_fma_f64x4-returns-goal
+from RattleIeee.Arithmetic use sub
+from RattleIeee.Float use Float, binary64, canonicalize
+from std.Path use ◌≡◌
+
+pub ruleset default_tactic = (with_elements, auto, canon)
+
+dot3_fma64_canon : (a b c d e f : Float)
+    → dot3_fma64 (canonicalize a) (canonicalize b) (canonicalize c)
+                 (canonicalize d) (canonicalize e) (canonicalize f)
+      ≡ dot3_fma64 a b c d e f
+dot3_fma64_canon a b c d e f = grind only canon
+
+pub sq_dist3_fma64-returns {𝓁} : sq_dist3_fma64-returns-goal {𝓁}
+sq_dist3_fma64-returns known =
+    grind only (
+      known.sub64-dx.ensures,
+      known.sub64-dy.ensures,
+      known.sub64-dz.ensures,
+      known.dot3_fma64.ensures,
+      dot3_fma64_canon
+    )
+
+pub sq_dist3_fma_f64x4-returns {𝓁} : sq_dist3_fma_f64x4-returns-goal {𝓁}
+sq_dist3_fma_f64x4-returns known l lt =
+    let hdx = simd_op64 (sub binary64) _ _ _ l known.sub-dx.ensures.value omega omega in
+    let hdy = simd_op64 (sub binary64) _ _ _ l known.sub-dy.ensures.value omega omega in
+    let hdz = simd_op64 (sub binary64) _ _ _ l known.sub-dz.ensures.value omega omega in
+    let hdot = known.dot3_fma_f64x4.ensures.value l lt in
+    let hc = dot3_fma64_canon
+               (lane_f64 known.sub-dx.result l)
+               (lane_f64 known.sub-dy.result l)
+               (lane_f64 known.sub-dz.result l)
+               (lane_f64 known.sub-dx.result l)
+               (lane_f64 known.sub-dy.result l)
+               (lane_f64 known.sub-dz.result l) in
+    grind_qf only (hdx, hdy, hdz, hdot, hc)

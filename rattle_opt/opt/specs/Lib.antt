@@ -1,0 +1,13 @@
+-- Specs for optimized KISS-ICP voxel distance kernels (reusing `dsp_core`).
+
+pub from Rattle.dsp_core.specs.Lanes use clane_f64, lane_f64
+from Rattle.dsp_core.specs.Dot use dot3_fma64
+from RattleIeee.Arithmetic use sub
+from RattleIeee.Float use Float, binary64
+
+abbrev pub sq_dist3_fma64 : Float → Float → Float → Float → Float → Float → Float
+sq_dist3_fma64 px py pz qx qy qz =
+    let dx = sub binary64 px qx in
+    let dy = sub binary64 py qy in
+    let dz = sub binary64 pz qz in
+    dot3_fma64 dx dy dz dx dy dz

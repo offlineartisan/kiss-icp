@@ -1,0 +1,233 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Verified optimized kernels for KISS-ICP `VoxelHashMap` (`kiss_icp_opt`).
+//!
+//! 1. `voxel_nearest_aos_opt`: single-pass squared-norm min scan + single final `sqrt64_total`,
+//!    matching the portable C++ backport (0 ULP distance vs `kiss_icp_base` on non-contracted builds).
+//! 2. `voxel_any_within_aos_opt`: squared-norm threshold scan (`d2 < map_resolution2`), 0 `sqrt` calls.
+//! 3. `sq_dist3_fma_f64x4` & `voxel_nearest_soa_avx2_opt`: 4-wide AVX2 `f64x4` FMA SoA kernel
+//!    reusing `@rattle_dsp_proofs//dsp_core::{load_f64x4, dot3_fma_f64x4, dot3_fma64, sqrt64_total}`.
+
+use core::simd::prelude::*;
+use dsp_core::{dot3_fma64, dot3_fma_f64x4, load_f64x4, sqrt64_total, sub64};
+use kiss_icp_base::sq_dist3_scalar;
+
+ghost { from RattleIeee.Float use canonicalize };
+
+/// Single-pass AoS squared-norm nearest-neighbor search + single final `sqrt64_total`.
+///
+/// Initializes `best_d2 = f64::INFINITY` so every finite `d2` (including `f64::MAX`)
+/// is accepted while `+inf` and `NaN` are rejected, matching upstream `(Zero, DBL_MAX)`
+/// sentinel behavior when no finite neighbor exists.
+pub fn voxel_nearest_aos_opt(
+    pts: &[f64],
+    n: usize,
+    qx: f64,
+    qy: f64,
+    qz: f64,
+    out_dist: &mut [f64],
+) -> usize
+    requires {
+        (n ≤ 1_000_000)
+        × (3 * n ≤ length pts.now)
+        × (1 ≤ length out_dist.old)
+    }
+    ensures {
+        (length out_dist.new ≡ length out_dist.old)
+        × (result ≤ n)
+    }
+{
+    let mut best_idx: usize = n;
+    let mut best_d2: f64 = f64::INFINITY;
+    let mut i: usize = 0;
+    while i < n {
+        let off = 3 * i;
+        let d2 = sq_dist3_scalar(pts[off], pts[off + 1], pts[off + 2], qx, qy, qz);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_idx = i;
+        }
+        i += 1;
+    }
+    if best_idx < n {
+        out_dist[0] = sqrt64_total(best_d2);
+        best_idx
+    } else {
+        out_dist[0] = f64::MAX;
+        n
+    }
+}
+
+/// Optimized AoS proximity predicate for `VoxelHashMap::AddPoints`:
+/// compares squared distances `d2 < map_resolution2` with zero `sqrt` calls.
+pub fn voxel_any_within_aos_opt(
+    pts: &[f64],
+    n: usize,
+    qx: f64,
+    qy: f64,
+    qz: f64,
+    map_resolution2: f64,
+) -> u32
+    requires {
+        (n ≤ 1_000_000)
+        × (3 * n ≤ length pts.now)
+    }
+    ensures { result ≤ 1 }
+{
+    let mut i: usize = 0;
+    while i < n {
+        let off = 3 * i;
+        let d2 = sq_dist3_scalar(pts[off], pts[off + 1], pts[off + 2], qx, qy, qz);
+        if d2 < map_resolution2 {
+            return 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Fused scalar 3D squared distance reusing `dsp_core::dot3_fma64`.
+#[inline(always)]
+pub fn sq_dist3_fma64(px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64) -> f64
+    ensures { canonicalize result ≡ specs.sq_dist3_fma64 px py pz qx qy qz }
+{
+    let dx = sub64(px, qx);
+    let dy = sub64(py, qy);
+    let dz = sub64(pz, qz);
+    dot3_fma64(dx, dy, dz, dx, dy, dz)
+}
+
+/// 4-wide AVX2 `f64x4` fused 3D squared distance reusing `dsp_core::dot3_fma_f64x4`.
+#[inline(always)]
+pub fn sq_dist3_fma_f64x4(
+    px: f64x4,
+    py: f64x4,
+    pz: f64x4,
+    qx: f64x4,
+    qy: f64x4,
+    qz: f64x4,
+) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+            ≡ specs.sq_dist3_fma64
+                (specs.lane_f64 px l) (specs.lane_f64 py l) (specs.lane_f64 pz l)
+                (specs.lane_f64 qx l) (specs.lane_f64 qy l) (specs.lane_f64 qz l)
+    }
+{
+    let dx = px - qx;
+    let dy = py - qy;
+    let dz = pz - qz;
+    dot3_fma_f64x4(dx, dy, dz, dx, dy, dz)
+}
+
+/// AVX2 4-wide SoA nearest-neighbor search ceiling kernel.
+///
+/// Evaluates 4 squared distances per iteration with `dsp_core::load_f64x4` +
+/// `sq_dist3_fma_f64x4` (via `dsp_core::dot3_fma_f64x4`), handles the `< 4` tail
+/// with `sq_dist3_fma64`, and computes `dsp_core::sqrt64_total` once at the end.
+#[inline(never)]
+pub fn voxel_nearest_soa_avx2_opt(
+    px: &[f64],
+    py: &[f64],
+    pz: &[f64],
+    n: usize,
+    qx: f64,
+    qy: f64,
+    qz: f64,
+    out_dist: &mut [f64],
+) -> usize
+    requires {
+        (n ≤ 1_000_000)
+        × (n ≤ length px.now)
+        × (n ≤ length py.now)
+        × (n ≤ length pz.now)
+        × (1 ≤ length out_dist.old)
+    }
+    ensures {
+        (length out_dist.new ≡ length out_dist.old)
+        × (result ≤ n)
+    }
+{
+    let qx_v = f64x4::splat(qx);
+    let qy_v = f64x4::splat(qy);
+    let qz_v = f64x4::splat(qz);
+
+    let mut best_idx: usize = n;
+    let mut best_d2: f64 = f64::INFINITY;
+    let mut i: usize = 0;
+
+    while i + 4 <= n {
+        let vx = load_f64x4(px, i);
+        let vy = load_f64x4(py, i);
+        let vz = load_f64x4(pz, i);
+        let d2_v = sq_dist3_fma_f64x4(vx, vy, vz, qx_v, qy_v, qz_v).to_array();
+        if d2_v[0] < best_d2 {
+            best_d2 = d2_v[0];
+            best_idx = i;
+        }
+        if d2_v[1] < best_d2 {
+            best_d2 = d2_v[1];
+            best_idx = i + 1;
+        }
+        if d2_v[2] < best_d2 {
+            best_d2 = d2_v[2];
+            best_idx = i + 2;
+        }
+        if d2_v[3] < best_d2 {
+            best_d2 = d2_v[3];
+            best_idx = i + 3;
+        }
+        i += 4;
+    }
+
+    while i < n {
+        let d2 = sq_dist3_fma64(px[i], py[i], pz[i], qx, qy, qz);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_idx = i;
+        }
+        i += 1;
+    }
+
+    if best_idx < n {
+        out_dist[0] = sqrt64_total(best_d2);
+        best_idx
+    } else {
+        out_dist[0] = f64::MAX;
+        n
+    }
+}
+
+#[test]
+fn test_opt_aos_and_soa_parity()
+    panics_only_if { ⊤ }
+{
+    let pts: [f64; 15] = [
+        3.0, 4.0, 0.0,
+        0.5, 0.0, 0.0,
+        1.0, 1.0, 1.0,
+        -0.25, 0.0, 0.0,
+        2.0, -2.0, 1.0,
+    ];
+    let px: [f64; 5] = [3.0, 0.5, 1.0, -0.25, 2.0];
+    let py: [f64; 5] = [4.0, 0.0, 1.0, 0.0, -2.0];
+    let pz: [f64; 5] = [0.0, 0.0, 1.0, 0.0, 1.0];
+    let mut d_base: [f64; 1] = [0.0];
+    let mut d_opt: [f64; 1] = [0.0];
+    let mut d_soa: [f64; 1] = [0.0];
+    let i_base = kiss_icp_base::voxel_nearest_aos_base(&pts, 5, 0.0, 0.0, 0.0, &mut d_base);
+    let i_opt = voxel_nearest_aos_opt(&pts, 5, 0.0, 0.0, 0.0, &mut d_opt);
+    let i_soa = voxel_nearest_soa_avx2_opt(&px, &py, &pz, 5, 0.0, 0.0, 0.0, &mut d_soa);
+    assert!(i_base == 3);
+    assert!(i_opt == 3);
+    assert!(i_soa == 3);
+    assert!(d_base[0] == 0.25);
+    assert!(d_opt[0] == 0.25);
+    assert!(d_soa[0] == 0.25);
+    let hit = voxel_any_within_aos_opt(&pts, 5, 0.0, 0.0, 0.0, 0.1);
+    let miss = voxel_any_within_aos_opt(&pts, 5, 0.0, 0.0, 0.0, 0.01);
+    assert!(hit == 1);
+    assert!(miss == 0);
+}

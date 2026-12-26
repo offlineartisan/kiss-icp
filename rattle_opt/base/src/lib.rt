@@ -1,0 +1,135 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Verified scalar baseline kernels for KISS-ICP `VoxelHashMap` (`kiss_icp_base`).
+//!
+//! Models upstream `VoxelHashMap::GetClosestNeighbor` (per-comparison Euclidean `norm()`
+//! with `sqrt` on both sides of `<` plus a final `sqrt`) and `VoxelHashMap::AddPoints`
+//! (`norm() < map_resolution`), reusing `@rattle_dsp_proofs//dsp_core` exact binary64 primitives.
+
+use dsp_core::{add64, mul64, sqrt64_total, sub64};
+
+ghost { from RattleIeee.Float use canonicalize };
+
+/// Exact non-FMA squared 3D Euclidean distance `((px-qx)^2 + (py-qy)^2) + (pz-qz)^2`
+/// matching Eigen `Vector3d::squaredNorm()` under `-ffp-contract=off`.
+#[inline(always)]
+pub fn sq_dist3_scalar(px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64) -> f64
+    ensures { canonicalize result ≡ specs.sq_dist3_64 px py pz qx qy qz }
+{
+    let dx = sub64(px, qx);
+    let dy = sub64(py, qy);
+    let dz = sub64(pz, qz);
+    let d2_xy = add64(mul64(dx, dx), mul64(dy, dy));
+    add64(d2_xy, mul64(dz, dz))
+}
+
+/// Exact non-FMA 3D Euclidean distance `sqrt(((px-qx)^2 + (py-qy)^2) + (pz-qz)^2)`
+/// matching Eigen `Vector3d::norm()` under `-ffp-contract=off`.
+#[inline(always)]
+pub fn dist3_scalar(px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64) -> f64
+    ensures { canonicalize result ≡ specs.dist3_64 px py pz qx qy qz }
+{
+    sqrt64_total(sq_dist3_scalar(px, py, pz, qx, qy, qz))
+}
+
+/// Baseline AoS (`[x0, y0, z0, ...]`) nearest-neighbor search modeling upstream
+/// `std::min_element` comparing `(lhs - query).norm() < (rhs - query).norm()`
+/// (2 `sqrt` calls per comparison + 1 final `sqrt`).
+///
+/// Returns `best_idx < n` and writes `out_dist[0] = best_dist` if a finite point
+/// with distance `< f64::MAX` exists; otherwise returns `n` and writes `out_dist[0] = f64::MAX`.
+pub fn voxel_nearest_aos_base(
+    pts: &[f64],
+    n: usize,
+    qx: f64,
+    qy: f64,
+    qz: f64,
+    out_dist: &mut [f64],
+) -> usize
+    requires {
+        (n ≤ 1_000_000)
+        × (3 * n ≤ length pts.now)
+        × (1 ≤ length out_dist.old)
+    }
+    ensures {
+        (length out_dist.new ≡ length out_dist.old)
+        × (result ≤ n)
+    }
+{
+    if n == 0 {
+        out_dist[0] = f64::MAX;
+        return 0;
+    }
+    let mut best_idx: usize = 0;
+    let mut i: usize = 1;
+    while i < n {
+        let off_i = 3 * i;
+        let off_b = 3 * best_idx;
+        let d_cand = dist3_scalar(pts[off_i], pts[off_i + 1], pts[off_i + 2], qx, qy, qz);
+        let d_best = dist3_scalar(pts[off_b], pts[off_b + 1], pts[off_b + 2], qx, qy, qz);
+        if d_cand < d_best {
+            best_idx = i;
+        }
+        i += 1;
+    }
+    let off_b = 3 * best_idx;
+    let d_final = dist3_scalar(pts[off_b], pts[off_b + 1], pts[off_b + 2], qx, qy, qz);
+    if d_final < f64::MAX {
+        out_dist[0] = d_final;
+        best_idx
+    } else {
+        out_dist[0] = f64::MAX;
+        n
+    }
+}
+
+/// Baseline AoS proximity predicate modeling upstream `VoxelHashMap::AddPoints`:
+/// returns `1` iff any point satisfies `(voxel_point - point).norm() < map_resolution`.
+pub fn voxel_any_within_aos_base(
+    pts: &[f64],
+    n: usize,
+    qx: f64,
+    qy: f64,
+    qz: f64,
+    map_resolution: f64,
+) -> u32
+    requires {
+        (n ≤ 1_000_000)
+        × (3 * n ≤ length pts.now)
+    }
+    ensures { result ≤ 1 }
+{
+    let mut i: usize = 0;
+    while i < n {
+        let off = 3 * i;
+        let d = dist3_scalar(pts[off], pts[off + 1], pts[off + 2], qx, qy, qz);
+        if d < map_resolution {
+            return 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+#[test]
+fn test_base_nearest_and_any_within()
+    panics_only_if { ⊤ }
+{
+    let pts: [f64; 9] = [
+        3.0, 4.0, 0.0,
+        0.5, 0.0, 0.0,
+        1.0, 1.0, 1.0,
+    ];
+    let mut dist: [f64; 1] = [0.0];
+    let idx = voxel_nearest_aos_base(&pts, 3, 0.0, 0.0, 0.0, &mut dist);
+    assert!(idx == 1);
+    assert!(dist[0] == 0.5);
+    let hit = voxel_any_within_aos_base(&pts, 3, 0.0, 0.0, 0.0, 0.6);
+    let miss = voxel_any_within_aos_base(&pts, 3, 0.0, 0.0, 0.0, 0.4);
+    assert!(hit == 1);
+    assert!(miss == 0);
+    let empty_idx = voxel_nearest_aos_base(&pts, 0, 0.0, 0.0, 0.0, &mut dist);
+    assert!(empty_idx == 0);
+    assert!(dist[0] == f64::MAX);
+}

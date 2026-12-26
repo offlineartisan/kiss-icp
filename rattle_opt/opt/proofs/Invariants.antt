@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌, ◌≤◌
+from Rattle.kiss_icp_opt.crate.given use
+    voxel_any_within_aos_opt-given, voxel_nearest_aos_opt-given, voxel_nearest_soa_avx2_opt-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub voxel_nearest_aos_opt {𝓁} : voxel_nearest_aos_opt-given {𝓁, _}
+voxel_nearest_aos_opt = record {
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × (now.best_idx ≤ now.n)
+    × (length now.out_dist.old ≡ length now.args.out_dist.old);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub voxel_any_within_aos_opt {𝓁} : voxel_any_within_aos_opt-given {𝓁, _}
+voxel_any_within_aos_opt = record {
+  loop-i = λ now. now.i ≤ now.n;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub voxel_nearest_soa_avx2_opt {𝓁} : voxel_nearest_soa_avx2_opt-given {𝓁, _}
+voxel_nearest_soa_avx2_opt = record {
+  loop-i = λ now.
+    (now.i ≤ now.n)
+    × (now.best_idx ≤ now.n)
+    × (length now.out_dist.old ≡ length now.args.out_dist.old);
+  loop-i-measure = λ now. now.n - now.i;
+  loop-i-2 = λ now.
+    (now.i ≤ now.n)
+    × (now.best_idx ≤ now.n)
+    × (length now.out_dist.old ≡ length now.args.out_dist.old);
+  loop-i-2-measure = λ now. now.n - now.i;
+}

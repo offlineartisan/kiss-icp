@@ -1,0 +1,14 @@
+-- Exact IEEE-754 binary64 specifications for KISS-ICP 3D voxel distance kernels.
+
+from RattleIeee.Arithmetic use add, mul, sqrt, sub
+from RattleIeee.Float use Float, binary64
+
+abbrev pub sq_dist3_64 : Float → Float → Float → Float → Float → Float → Float
+sq_dist3_64 px py pz qx qy qz =
+    let dx = sub binary64 px qx in
+    let dy = sub binary64 py qy in
+    let dz = sub binary64 pz qz in
+    add binary64 (add binary64 (mul binary64 dx dx) (mul binary64 dy dy)) (mul binary64 dz dz)
+
+abbrev pub dist3_64 : Float → Float → Float → Float → Float → Float → Float
+dist3_64 px py pz qx qy qz = sqrt binary64 (sq_dist3_64 px py pz qx qy qz)

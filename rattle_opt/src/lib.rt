@@ -1,0 +1,110 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge for verified KISS-ICP `VoxelHashMap` kernels (`kiss_icp_base` and `kiss_icp_opt`).
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiss_icp_rattle_voxel_nearest_aos_base(
+    pts: &[f64],
+    n: usize,
+    qx: f64,
+    qy: f64,
+    qz: f64,
+    out_dist: &mut [f64],
+) -> usize
+    requires {
+        (n ≤ 1_000_000)
+        × (3 * n ≤ length pts.now)
+        × (1 ≤ length out_dist.old)
+    }
+    ensures {
+        (length out_dist.new ≡ length out_dist.old)
+        × (result ≤ n)
+    }
+{
+    kiss_icp_base::voxel_nearest_aos_base(pts, n, qx, qy, qz, out_dist)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiss_icp_rattle_voxel_any_within_aos_base(
+    pts: &[f64],
+    n: usize,
+    qx: f64,
+    qy: f64,
+    qz: f64,
+    map_resolution: f64,
+) -> u32
+    requires {
+        (n ≤ 1_000_000)
+        × (3 * n ≤ length pts.now)
+    }
+    ensures { result ≤ 1 }
+{
+    kiss_icp_base::voxel_any_within_aos_base(pts, n, qx, qy, qz, map_resolution)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiss_icp_rattle_voxel_nearest_aos_opt(
+    pts: &[f64],
+    n: usize,
+    qx: f64,
+    qy: f64,
+    qz: f64,
+    out_dist: &mut [f64],
+) -> usize
+    requires {
+        (n ≤ 1_000_000)
+        × (3 * n ≤ length pts.now)
+        × (1 ≤ length out_dist.old)
+    }
+    ensures {
+        (length out_dist.new ≡ length out_dist.old)
+        × (result ≤ n)
+    }
+{
+    kiss_icp_opt::voxel_nearest_aos_opt(pts, n, qx, qy, qz, out_dist)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiss_icp_rattle_voxel_any_within_aos_opt(
+    pts: &[f64],
+    n: usize,
+    qx: f64,
+    qy: f64,
+    qz: f64,
+    map_resolution2: f64,
+) -> u32
+    requires {
+        (n ≤ 1_000_000)
+        × (3 * n ≤ length pts.now)
+    }
+    ensures { result ≤ 1 }
+{
+    kiss_icp_opt::voxel_any_within_aos_opt(pts, n, qx, qy, qz, map_resolution2)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kiss_icp_rattle_voxel_nearest_soa_avx2_opt(
+    px: &[f64],
+    py: &[f64],
+    pz: &[f64],
+    n: usize,
+    qx: f64,
+    qy: f64,
+    qz: f64,
+    out_dist: &mut [f64],
+) -> usize
+    requires {
+        (n ≤ 1_000_000)
+        × (n ≤ length px.now)
+        × (n ≤ length py.now)
+        × (n ≤ length pz.now)
+        × (1 ≤ length out_dist.old)
+    }
+    ensures {
+        (length out_dist.new ≡ length out_dist.old)
+        × (result ≤ n)
+    }
+{
+    kiss_icp_opt::voxel_nearest_soa_avx2_opt(px, py, pz, n, qx, qy, qz, out_dist)
+}
