@@ -23,30 +23,22 @@
 #include "Registration.hpp"
 
 #include <tbb/blocked_range.h>
-#include <tbb/concurrent_vector.h>
 #include <tbb/global_control.h>
-#include <tbb/info.h>
-#include <tbb/parallel_for.h>
 #include <tbb/parallel_reduce.h>
 #include <tbb/task_arena.h>
 
 #include <algorithm>
-#include <cmath>
-#include <numeric>
 #include <sophus/se3.hpp>
 #include <sophus/so3.hpp>
-#include <tuple>
+#include <utility>
 
 #include "VoxelHashMap.hpp"
-#include "VoxelUtils.hpp"
 
 namespace Eigen {
 using Matrix6d = Eigen::Matrix<double, 6, 6>;
-using Matrix3_6d = Eigen::Matrix<double, 3, 6>;
 using Vector6d = Eigen::Matrix<double, 6, 1>;
 }  // namespace Eigen
 
-using Correspondences = tbb::concurrent_vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>>;
 using LinearSystem = std::pair<Eigen::Matrix6d, Eigen::Vector6d>;
 
 namespace {
@@ -57,66 +49,79 @@ void TransformPoints(const Sophus::SE3d &T, std::vector<Eigen::Vector3d> &points
                    [&](const auto &point) { return T * point; });
 }
 
-Correspondences DataAssociation(const std::vector<Eigen::Vector3d> &points,
-                                const kiss_icp::VoxelHashMap &voxel_map,
-                                const double max_correspondance_distance) {
+LinearSystem BuildLinearSystem(const std::vector<Eigen::Vector3d> &points,
+                               const kiss_icp::VoxelHashMap &voxel_map,
+                               const double max_correspondence_distance,
+                               const double kernel_scale) {
+    const double kernel_scale2 = square(kernel_scale);
     using points_iterator = std::vector<Eigen::Vector3d>::const_iterator;
-    Correspondences correspondences;
-    correspondences.reserve(points.size());
-    tbb::parallel_for(
+
+    auto sum_linear_systems = [](const LinearSystem &a, const LinearSystem &b) {
+        return LinearSystem(a.first + b.first, a.second + b.second);
+    };
+
+    auto [JTJ, JTr] = tbb::parallel_reduce(
         // Range
         tbb::blocked_range<points_iterator>{points.cbegin(), points.cend()},
-        [&](const tbb::blocked_range<points_iterator> &r) {
-            std::for_each(r.begin(), r.end(), [&](const auto &point) {
-                const auto &[closest_neighbor, distance] = voxel_map.GetClosestNeighbor(point);
-                if (distance < max_correspondance_distance) {
-                    correspondences.emplace_back(point, closest_neighbor);
-                }
-            });
-        });
-    return correspondences;
-}
-
-LinearSystem BuildLinearSystem(const Correspondences &correspondences, const double kernel_scale) {
-    auto compute_jacobian_and_residual = [](const auto &correspondence) {
-        const auto &[source, target] = correspondence;
-        const Eigen::Vector3d residual = source - target;
-        Eigen::Matrix3_6d J_r;
-        J_r.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity();
-        J_r.block<3, 3>(0, 3) = -1.0 * Sophus::SO3d::hat(source);
-        return std::make_tuple(J_r, residual);
-    };
-
-    auto sum_linear_systems = [](LinearSystem a, const LinearSystem &b) {
-        a.first += b.first;
-        a.second += b.second;
-        return a;
-    };
-
-    auto GM_weight = [&](const double &residual2) {
-        return square(kernel_scale) / square(kernel_scale + residual2);
-    };
-
-    using correspondence_iterator = Correspondences::const_iterator;
-    const auto &[JTJ, JTr] = tbb::parallel_reduce(
-        // Range
-        tbb::blocked_range<correspondence_iterator>{correspondences.cbegin(),
-                                                    correspondences.cend()},
         // Identity
         LinearSystem(Eigen::Matrix6d::Zero(), Eigen::Vector6d::Zero()),
-        // 1st Lambda: Parallel computation
-        [&](const tbb::blocked_range<correspondence_iterator> &r, LinearSystem J) -> LinearSystem {
-            return std::transform_reduce(
-                r.begin(), r.end(), J, sum_linear_systems, [&](const auto &correspondence) {
-                    const auto &[J_r, residual] = compute_jacobian_and_residual(correspondence);
-                    const double w = GM_weight(residual.squaredNorm());
-                    return LinearSystem(J_r.transpose() * w * J_r,        // JTJ
-                                        J_r.transpose() * w * residual);  // JTr
-                });
+        // 1st Lambda: Fused data association and closed-form symmetric 6x6 normal equations
+        [&](const tbb::blocked_range<points_iterator> &r, LinearSystem J) -> LinearSystem {
+            auto &[H, b] = J;
+            for (auto it = r.begin(); it != r.end(); ++it) {
+                const Eigen::Vector3d &source = *it;
+                const auto &[target, distance] = voxel_map.GetClosestNeighbor(source);
+                if (distance >= max_correspondence_distance) continue;
+
+                const Eigen::Vector3d residual = source - target;
+                const double w = kernel_scale2 / square(kernel_scale + residual.squaredNorm());
+
+                const double sx = source.x();
+                const double sy = source.y();
+                const double sz = source.z();
+                const double wx = w * sx;
+                const double wy = w * sy;
+                const double wz = w * sz;
+
+                // J_r = [I_3, -[s]_x]: accumulate upper triangle of J_r^T * w * J_r
+                H(0, 0) += w;
+                H(1, 1) += w;
+                H(2, 2) += w;
+
+                H(0, 4) += wz;
+                H(0, 5) -= wy;
+                H(1, 3) -= wz;
+                H(1, 5) += wx;
+                H(2, 3) += wy;
+                H(2, 4) -= wx;
+
+                const double wxx = wx * sx;
+                const double wyy = wy * sy;
+                const double wzz = wz * sz;
+                H(3, 3) += wyy + wzz;
+                H(4, 4) += wxx + wzz;
+                H(5, 5) += wxx + wyy;
+                H(3, 4) -= wx * sy;
+                H(3, 5) -= wx * sz;
+                H(4, 5) -= wy * sz;
+
+                // J_r^T * w * residual = [w * residual; w * (s x residual)]
+                const double wrx = w * residual.x();
+                const double wry = w * residual.y();
+                const double wrz = w * residual.z();
+                b(0) += wrx;
+                b(1) += wry;
+                b(2) += wrz;
+                b(3) += sy * wrz - sz * wry;
+                b(4) += sz * wrx - sx * wrz;
+                b(5) += sx * wry - sy * wrx;
+            }
+            return J;
         },
-        // 2nd Lambda: Parallel reduction of the private Jacboians
+        // 2nd Lambda: Parallel reduction of the private Jacobians
         sum_linear_systems);
 
+    JTJ.triangularView<Eigen::StrictlyLower>() = JTJ.transpose();
     return {JTJ, JTr};
 }
 }  // namespace
@@ -149,10 +154,8 @@ Sophus::SE3d Registration::AlignPointsToMap(const std::vector<Eigen::Vector3d> &
     // ICP-loop
     Sophus::SE3d T_icp = Sophus::SE3d();
     for (int j = 0; j < max_num_iterations_; ++j) {
-        // Equation (10)
-        const auto correspondences = DataAssociation(source, voxel_map, max_distance);
-        // Equation (11)
-        const auto &[JTJ, JTr] = BuildLinearSystem(correspondences, kernel_scale);
+        // Equations (10) & (11)
+        const auto &[JTJ, JTr] = BuildLinearSystem(source, voxel_map, max_distance, kernel_scale);
         const Eigen::Vector6d dx = JTJ.ldlt().solve(-JTr);
         const Sophus::SE3d estimation = Sophus::SE3d::exp(dx);
         // Equation (12)

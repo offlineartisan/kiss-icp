@@ -24,48 +24,86 @@
 
 #include <Eigen/Core>
 #include <algorithm>
-#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <sophus/se3.hpp>
 #include <vector>
 
 #include "VoxelUtils.hpp"
 
-namespace {
-using kiss_icp::Voxel;
-static const std::array<Voxel, 27> voxel_shifts{
-    {Voxel{0, 0, 0},   Voxel{1, 0, 0},   Voxel{-1, 0, 0},  Voxel{0, 1, 0},   Voxel{0, -1, 0},
-     Voxel{0, 0, 1},   Voxel{0, 0, -1},  Voxel{1, 1, 0},   Voxel{1, -1, 0},  Voxel{-1, 1, 0},
-     Voxel{-1, -1, 0}, Voxel{1, 0, 1},   Voxel{1, 0, -1},  Voxel{-1, 0, 1},  Voxel{-1, 0, -1},
-     Voxel{0, 1, 1},   Voxel{0, 1, -1},  Voxel{0, -1, 1},  Voxel{0, -1, -1}, Voxel{1, 1, 1},
-     Voxel{1, 1, -1},  Voxel{1, -1, 1},  Voxel{1, -1, -1}, Voxel{-1, 1, 1},  Voxel{-1, 1, -1},
-     Voxel{-1, -1, 1}, Voxel{-1, -1, -1}}};
-}  // namespace
-
 namespace kiss_icp {
 
 std::tuple<Eigen::Vector3d, double> VoxelHashMap::GetClosestNeighbor(
     const Eigen::Vector3d &query) const {
+    if (!query.allFinite()) {
+        return std::make_tuple(Eigen::Vector3d::Zero(), std::numeric_limits<double>::max());
+    }
     // Convert the point to voxel coordinates
-    const auto &voxel = PointToVoxel(query, voxel_size_);
-    // Find the nearest neighbor
+    const auto voxel = PointToVoxel(query, voxel_size_);
+    // Find the nearest neighbor using squared distances and hierarchical voxel-box lower bounds
     Eigen::Vector3d closest_neighbor = Eigen::Vector3d::Zero();
-    double closest_distance = std::numeric_limits<double>::max();
-    std::for_each(voxel_shifts.cbegin(), voxel_shifts.cend(), [&](const auto &voxel_shift) {
-        const auto &query_voxel = voxel + voxel_shift;
-        auto search = map_.find(query_voxel);
+    double closest_distance2 = std::numeric_limits<double>::infinity();
+
+    const auto scan_voxel = [&](const Voxel &query_voxel) {
+        const auto search = map_.find(query_voxel);
         if (search != map_.end()) {
             const auto &points = search.value();
-            const Eigen::Vector3d &neighbor = *std::min_element(
-                points.cbegin(), points.cend(), [&](const auto &lhs, const auto &rhs) {
-                    return (lhs - query).norm() < (rhs - query).norm();
-                });
-            double distance = (neighbor - query).norm();
-            if (distance < closest_distance) {
-                closest_neighbor = neighbor;
-                closest_distance = distance;
+            for (const auto &point : points) {
+                const double dist2 = (point - query).squaredNorm();
+                if (dist2 < closest_distance2) {
+                    closest_neighbor = point;
+                    closest_distance2 = dist2;
+                }
             }
         }
-    });
+    };
+
+    // Inspect the query's own voxel first so the upper bound tightens before neighbor probes.
+    scan_voxel(voxel);
+
+    // Precompute lower-bound squared axis distances to adjacent voxel planes (-1, 0, +1).
+    // A conservative 1e-12 relative slack guards against 1-ULP rounding in PointToVoxel.
+    const bool can_prune = (voxel_size_ > 0.0);
+    double gx[3] = {0.0, 0.0, 0.0};
+    double gy[3] = {0.0, 0.0, 0.0};
+    double gz[3] = {0.0, 0.0, 0.0};
+    if (can_prune) {
+        const auto fill_axis = [&](double q, int v, double (&g)[3]) {
+            const double lo = static_cast<double>(v) * voxel_size_;
+            const double hi = static_cast<double>(static_cast<int64_t>(v) + 1) * voxel_size_;
+            const double slack = (std::abs(q) + voxel_size_) * 1e-12;
+            const double gn = std::max(0.0, (q - lo) - slack);
+            const double gp = std::max(0.0, (hi - q) - slack);
+            g[0] = 0.0;      // shift 0
+            g[1] = gp * gp;  // shift +1
+            g[2] = gn * gn;  // shift -1
+        };
+        fill_axis(query.x(), voxel.x(), gx);
+        fill_axis(query.y(), voxel.y(), gy);
+        fill_axis(query.z(), voxel.z(), gz);
+    }
+
+    static constexpr int shifts[3] = {0, 1, -1};
+    for (int ix = 0; ix < 3; ++ix) {
+        const double lbx = gx[ix];
+        if (lbx > closest_distance2) continue;
+        const int vx = voxel.x() + shifts[ix];
+        for (int iy = 0; iy < 3; ++iy) {
+            const double lbxy = lbx + gy[iy];
+            if (lbxy > closest_distance2) continue;
+            const int vy = voxel.y() + shifts[iy];
+            for (int iz = 0; iz < 3; ++iz) {
+                if (ix == 0 && iy == 0 && iz == 0) continue;
+                if (lbxy + gz[iz] > closest_distance2) continue;
+                scan_voxel(Voxel{vx, vy, voxel.z() + shifts[iz]});
+            }
+        }
+    }
+
+    const double closest_distance = std::isinf(closest_distance2)
+                                        ? std::numeric_limits<double>::max()
+                                        : std::sqrt(closest_distance2);
     return std::make_tuple(closest_neighbor, closest_distance);
 }
 
@@ -95,7 +133,7 @@ void VoxelHashMap::Update(const std::vector<Eigen::Vector3d> &points, const Soph
 }
 
 void VoxelHashMap::AddPoints(const std::vector<Eigen::Vector3d> &points) {
-    const double map_resolution = std::sqrt(voxel_size_ * voxel_size_ / max_points_per_voxel_);
+    const double map_resolution2 = voxel_size_ * voxel_size_ / max_points_per_voxel_;
     std::for_each(points.cbegin(), points.cend(), [&](const auto &point) {
         const auto voxel = PointToVoxel(point, voxel_size_);
         auto search = map_.find(voxel);
@@ -104,7 +142,7 @@ void VoxelHashMap::AddPoints(const std::vector<Eigen::Vector3d> &points) {
             if (voxel_points.size() == max_points_per_voxel_ ||
                 std::any_of(voxel_points.cbegin(), voxel_points.cend(),
                             [&](const auto &voxel_point) {
-                                return (voxel_point - point).norm() < map_resolution;
+                                return (voxel_point - point).squaredNorm() < map_resolution2;
                             })) {
                 return;
             }
